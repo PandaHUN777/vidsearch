@@ -1,5 +1,6 @@
 import fnmatch
 import json
+import math
 import os
 import sys
 from typing import List, Optional
@@ -244,20 +245,59 @@ class VidSearch:
         With `load_encoder=False` the image/text encoder is not instantiated, which
         avoids downloading the model for metadata-only commands like `vidsearch info`.
         """
-        if not os.path.exists(os.path.join(path, "config.json")):
-            raise SystemExit(f"No index found at '{path}'. Run: vidsearch index <video-or-folder> first.")
-        with open(os.path.join(path, "config.json")) as f:
-            cfg = json.load(f)
+        config_path = os.path.join(path, "config.json")
+
+        def corrupt(reason: str) -> SystemExit:
+            return SystemExit(f"Index at {path} is corrupted or incomplete: {reason}")
+
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except FileNotFoundError:
+            raise SystemExit(f"No index found at '{path}'. Run: vidsearch index <video-or-folder> first.") from None
+        except json.JSONDecodeError as exc:
+            raise corrupt(f"invalid JSON in config.json (line {exc.lineno}, column {exc.colno})") from None
+        except UnicodeDecodeError:
+            raise corrupt("config.json is not valid UTF-8") from None
+        if not isinstance(cfg, dict):
+            raise corrupt("config.json must contain a JSON object")
+        for field in ("encoder", "index"):
+            if field not in cfg:
+                raise corrupt(f"missing {field!r} in config.json")
+
+        # Older indexes omit extractor and fps.
+        extractor_name = cfg.get("extractor", "fixed_fps")
+        for field, name, registry in (
+            ("encoder", cfg["encoder"], ENCODERS),
+            ("index", cfg["index"], INDEXES),
+            ("extractor", extractor_name, EXTRACTORS),
+        ):
+            if not isinstance(name, str) or not name:
+                raise corrupt(f"{field!r} must be a non-empty string")
+            if (field != "encoder" or load_encoder) and name not in registry:
+                raise corrupt(f"unknown {field} {name!r} in config.json")
+        encoder_kw = cfg.get("encoder_kw", {})
+        if not isinstance(encoder_kw, dict):
+            raise corrupt("'encoder_kw' must be a JSON object")
+        fps = cfg.get("fps", 1.0)
+        if type(fps) not in (int, float) or fps <= 0 or (isinstance(fps, float) and not math.isfinite(fps)):
+            raise corrupt("'fps' must be a positive number")
+
         obj = cls.__new__(cls)
         obj.encoder_name, obj.index_name = cfg["encoder"], cfg["index"]
-        obj.encoder_kw = cfg.get("encoder_kw", {})
-        obj.encoder = get(ENCODERS, cfg["encoder"], **obj.encoder_kw) if load_encoder else None
-        obj.index = INDEXES[cfg["index"]].load(path)
-        # Older indexes have no "extractor"/"fps" in config.json: fall back to
-        # the defaults they were built with.
-        obj.extractor_name = cfg.get("extractor",  "fixed_fps")
-        obj.fps = cfg.get("fps",1.0)
-        obj.extractor = get( EXTRACTORS, obj.extractor_name,  fps=obj.fps)
+        obj.encoder_kw = encoder_kw
+        try:
+            obj.index = INDEXES[obj.index_name].load(path)
+        except FileNotFoundError as exc:
+            if not exc.filename:
+                raise
+            raise corrupt(f"missing {os.path.basename(exc.filename)!r}") from None
+        except json.JSONDecodeError as exc:
+            raise corrupt(f"invalid index metadata JSON (line {exc.lineno}, column {exc.colno})") from None
+        obj.encoder = get(ENCODERS, obj.encoder_name, **obj.encoder_kw) if load_encoder else None
+        obj.extractor_name = extractor_name
+        obj.fps = fps
+        obj.extractor = get(EXTRACTORS, extractor_name, fps=fps)
         obj.batch_size = 32
         obj.ocr_every = 2.0
         obj.transcriber = None

@@ -34,6 +34,9 @@ vidsearch info                            # show what an index contains (encoder
     3:15  0.171  /videos/party.mp4
 ```
 
+If `vidsearch info` reports a corrupt or incomplete index, check the reported file or setting.
+If needed, re-index the original videos into a new directory with `vidsearch index <path> --out <new-index>`.
+
 ### 🗣 Search what's said, too
 ```bash
 pip install "vidsearch[speech]"
